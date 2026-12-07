@@ -224,30 +224,71 @@
     return bits;
   }
 
-  /* ---- The solver, in slices -------------------------------------------------
-     ⚠️ NEVER in one go. Two seconds of hashing in a single stretch make any
-     game stutter, and right after load of all moments. So small slices with
-     a scheduler in between that does not stall the frame. MessageChannel
-     instead of setTimeout, because setTimeout is throttled to one second in
-     a background tab and the solver would never finish. */
-  function solve(challenge, bits, done) {
+  /* ---- The solver: a worker first, slices only as a fallback ----------------
+     ⚠️ NEVER in one go on the main thread. Two seconds of hashing in a single
+     stretch make any game stutter, and right after load of all moments.
+     First choice is a Web Worker built from this very function (Blob URL, no
+     second file): the main thread does nothing at all. Measured 2026-12-07 on
+     an M1 in READY PLAYER 42: back-to-back 12 ms slices took 28 % of the main
+     thread while a 3D game was running, because MessageChannel runs the next
+     slice before the browser gets a frame in.
+     Fallback (no Worker, or a CSP that forbids blob: workers): small time
+     slices, at most one per frame while the tab is visible (rAF), and
+     MessageChannel in a background tab, where rAF stops and setTimeout is
+     throttled to one second. */
+  var POW_MAX = 4000000;   /* hopeless beyond this, then go without */
+  function solveSliced(challenge, bits, done) {
     var n = 0, channel = null;
     try { channel = new MessageChannel(); } catch (e) {}
+    function next() {
+      var visible = typeof document === 'undefined' || document.visibilityState !== 'hidden';
+      if (visible && typeof requestAnimationFrame === 'function') requestAnimationFrame(function () { setTimeout(slice, 0); });
+      else if (channel) channel.port2.postMessage(0);
+      else setTimeout(slice, 0);
+    }
     /* ⚠️ The slice is measured by TIME, not by count. A fixed counter is
        too small on a fast machine and a visible hitch on an old phone.
-       Twelve milliseconds fit under a single frame at 60 Hz. */
+       Six milliseconds, once per frame, leave the game most of a 60 Hz frame.
+       Slower than before on purpose: an average difficulty-18 challenge takes
+       about 7 s at 60 Hz, still long before the first run ends. */
     function slice() {
-      var deadline = (Date.now ? Date.now() : +new Date()) + 12;
+      var deadline = (Date.now ? Date.now() : +new Date()) + 6;
       do {
-        for (var i = 0; i < 400; i++, n++) {
+        for (var i = 0; i < 200; i++, n++) {
           if (sha256bits(challenge + ':' + n) >= bits) { done(String(n)); return; }
         }
       } while ((Date.now ? Date.now() : +new Date()) < deadline);
-      if (n > 4000000) return;   /* hopeless, then go without */
-      if (channel) channel.port2.postMessage(0); else setTimeout(slice, 0);
+      if (n > POW_MAX) return;
+      next();
     }
     if (channel) channel.port1.onmessage = slice;
     slice();
+  }
+
+  function solve(challenge, bits, done) {
+    var url = null, w = null, over = false;
+    function fallback() {
+      if (over) return; over = true;
+      try { if (w) w.terminate(); } catch (e) {}
+      try { if (url) URL.revokeObjectURL(url); } catch (e2) {}
+      solveSliced(challenge, bits, done);
+    }
+    try {
+      if (typeof Worker !== 'function' || typeof Blob !== 'function' || !window.URL || !URL.createObjectURL) return fallback();
+      var src = 'var K256=' + JSON.stringify(K256) + ';\n' + sha256bits.toString() + '\n' +
+        'onmessage=function(e){var c=e.data.c,b=e.data.b;' +
+        'for(var n=0;n<=' + POW_MAX + ';n++){if(sha256bits(c+":"+n)>=b){postMessage(String(n));return;}}postMessage(null);};';
+      url = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
+      w = new Worker(url);
+      w.onmessage = function (e) {
+        if (over) return; over = true;
+        try { w.terminate(); URL.revokeObjectURL(url); } catch (x) {}
+        if (e.data) done(e.data);
+      };
+      /* A CSP that blocks blob: workers reports here (or throws above). */
+      w.onerror = function (ev) { try { if (ev && ev.preventDefault) ev.preventDefault(); } catch (x) {} fallback(); };
+      w.postMessage({ c: challenge, b: bits });
+    } catch (e) { fallback(); }
   }
 
   function openSession() {
